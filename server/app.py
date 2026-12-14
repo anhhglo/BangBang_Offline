@@ -44,6 +44,47 @@ class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(WWW), **kwargs)
 
+    # --- Security hardening (local audit patch) ---------------------------------
+    MAX_BODY = 1 << 20  # 1 MiB; game JSON requests are tiny
+    # Optional public exposure through a tunnel (off unless BB_PUBLIC_HOST is set).
+    PUBLIC_HOST = os.environ.get('BB_PUBLIC_HOST', '').strip().lower()
+    PUBLIC_USERS = {u.strip() for u in os.environ.get('BB_PUBLIC_USERS', '').split(',') if u.strip()}
+
+    def _is_public(self) -> bool:
+        h = self.headers
+        return bool(self.PUBLIC_HOST and (
+            (h.get('Host') or '').strip().lower() == self.PUBLIC_HOST
+            or h.get('Cf-Connecting-Ip') or h.get('Cf-Ray') or h.get('X-Forwarded-For')))
+
+    def parse_request(self) -> bool:
+        """Reject foreign Host headers on loopback servers (DNS-rebinding defence)."""
+        if not super().parse_request():
+            return False
+        bound = self.server.server_address[0]
+        if bound in ('127.0.0.1', '::1', 'localhost'):
+            port = self.server.server_address[1]
+            allowed = {f'127.0.0.1:{port}', f'localhost:{port}', f'[::1]:{port}'}
+            host = (self.headers.get('Host') or '').strip().lower()
+            if self._is_public():
+                # Tunnelled request: only the configured public host, and never the admin surface.
+                if host != self.PUBLIC_HOST:
+                    self.send_error(421, 'Misdirected Request')
+                    return False
+                from urllib.parse import unquote
+                import posixpath
+                clean = posixpath.normpath(unquote(urlparse(self.path).path))
+                if clean.startswith('/admin') or clean.startswith('/api/admin') or clean.startswith('/bots'):
+                    self.send_error(404, 'Not found')
+                    return False
+            elif host not in allowed:
+                self.send_error(421, 'Misdirected Request')
+                return False
+        return True
+
+    def list_directory(self, path):
+        self.send_error(404, 'Not found')
+        return None
+
     def end_headers(self) -> None:
         path = urlparse(getattr(self, 'path', '')).path
         import admin_buff
@@ -96,13 +137,20 @@ class Handler(SimpleHTTPRequestHandler):
         elif set_cookie:
             self.send_header(
                 "Set-Cookie",
-                f"bb_web_session={set_cookie}; Path=/; Max-Age=86400; HttpOnly; SameSite=Lax",
+                f"bb_web_session={set_cookie}; Path=/; Max-Age=86400; HttpOnly; SameSite=Lax"
+                + ("; Secure" if self.PUBLIC_HOST and (self.headers.get('Host') or '').strip().lower() == self.PUBLIC_HOST else ""),
             )
         self.end_headers()
         self.wfile.write(body)
 
     def _read_json(self) -> dict:
-        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n < 0 or n > self.MAX_BODY:
+            self.close_connection = True
+            return {}
         raw = self.rfile.read(n) if n else b"{}"
         try:
             return json.loads(raw.decode("utf-8") or "{}")
@@ -160,29 +208,31 @@ class Handler(SimpleHTTPRequestHandler):
 
         file_path = WWW / path.lstrip("/")
         if not file_path.exists():
-            # Dynamically fetch & cache any missing asset from netzone mirror
-            if path.startswith("/rez/") or path.endswith((".swf", ".png", ".jpg", ".dat", ".cub", ".xml")):
+            # Optional mirror download of missing assets. DISABLED by default (offline build).
+            # Enable explicitly with env BB_ALLOW_MIRROR=1. TLS verification stays ON, the
+            # target path must stay inside www/, only asset extensions are accepted, size capped.
+            if os.environ.get("BB_ALLOW_MIRROR") == "1" and path.startswith("/rez/") and path.lower().endswith(
+                    (".swf", ".png", ".jpg", ".dat", ".cub", ".xml")):
                 try:
                     import urllib.request
-                    import ssl
-                    ctx = ssl.create_default_context()
-                    ctx.check_hostname = False
-                    ctx.verify_mode = ssl.CERT_NONE
-                    upstream_url = f"https://netzone.id.vn{path}"
-                    req = urllib.request.Request(upstream_url, headers={"User-Agent": "Mozilla/5.0 BB-private-mirror"})
-                    with urllib.request.urlopen(req, context=ctx, timeout=5) as resp:
-                        if resp.status == 200:
-                            data = resp.read()
-                            file_path.parent.mkdir(parents=True, exist_ok=True)
-                            file_path.write_bytes(data)
-                            log.info(f"[http] Proxy-cached {path} ({len(data)} bytes) from netzone")
-                            self.send_response(200)
-                            ctype = self.guess_type(str(file_path))
-                            self.send_header("Content-Type", ctype)
-                            self.send_header("Content-Length", str(len(data)))
-                            self.end_headers()
-                            self.wfile.write(data)
-                            return
+                    from urllib.parse import unquote
+                    rel = unquote(path).lstrip("/")
+                    target = (WWW / rel).resolve()
+                    if WWW.resolve() not in target.parents or ".." in rel.split("/"):
+                        raise ValueError("path escapes www")
+                    req = urllib.request.Request("https://netzone.id.vn/" + rel, headers={"User-Agent": "Mozilla/5.0 BB-private-mirror"})
+                    with urllib.request.urlopen(req, timeout=5) as resp:  # default context: certificate verified
+                        data = resp.read(50 * 1024 * 1024 + 1)
+                    if resp.status == 200 and 0 < len(data) <= 50 * 1024 * 1024:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(data)
+                        log.info(f"[http] mirror-cached {rel} ({len(data)} bytes)")
+                        self.send_response(200)
+                        self.send_header("Content-Type", self.guess_type(str(target)))
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
                 except Exception:
                     pass
 
@@ -218,6 +268,9 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(400,dict(success=False,message=str(exc)))
         if path == "/api/login":
             payload = self._read_json()
+            if self._is_public() and str(payload.get("username") or "").strip() not in self.PUBLIC_USERS:
+                # Public tunnel: no self-registration, no access to other local accounts.
+                return self._json(200, {"success": False, "message": "Sai tài khoản hoặc mật khẩu."}, clear_cookie=True)
             result = STORE.login(str(payload.get("username") or ""), str(payload.get("password") or ""))
             if result.get("success"):
                 cookie = result.pop("cookie")
