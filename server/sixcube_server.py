@@ -985,6 +985,12 @@ def _client_handler(conn: socket.socket, addr) -> None:
             tick_actions()
             frames = _pop_frames(buf)
             if not frames:
+                # The arena only advances when this loop wakes. Set the battle cadence
+                # from the live state: a restored or resumed battle never passes through
+                # the loading path, and would otherwise tick only when the client talks.
+                live = session_state.get('battle')
+                if live and live.get('entered') and live.get('actions'):
+                    conn.settimeout(0.02)
                 try:
                     chunk = conn.recv(4096)
                 except socket.timeout:
