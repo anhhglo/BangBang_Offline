@@ -31,9 +31,9 @@ Tài khoản có sẵn để bắt đầu:
 | Mục | Giá trị |
 |---|---|
 | Tài khoản | `html5_m5_xayda` |
-| Mật khẩu | `nxAZXXe5MzepFg` |
+| Mật khẩu | (đã đổi, hỏi người đóng gói) |
 
-Đây là dữ liệu mẫu đi kèm. Nếu muốn dùng tài khoản riêng, tạo tài khoản trong web buff theo mục 5.
+Mật khẩu mẫu công khai trước đây đã bị thay vì không an toàn. Nếu muốn dùng tài khoản riêng, tạo tài khoản trong web buff theo mục 5.
 
 Game thường mở tại `http://127.0.0.1:19083/html5/`. Khi cổng đó đang được dùng, chương trình tự chọn cổng khác và mở đúng địa chỉ. Hãy dùng địa chỉ hiện trong cửa sổ server, không cố truy cập cổng cũ.
 
