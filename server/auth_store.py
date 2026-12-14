@@ -65,7 +65,7 @@ class Store:
         db.execute('INSERT INTO sessions VALUES (?,?,?,?)',(token,username,cookie,time.time()+300))
         return token,cookie
 
-    def login(self, username, password):
+    def login(self, username, password, allow_register=True):
         username = username.strip()
         # Explicit local test account requested by the owner. It still has a
         # stored salted password and follows the same session/identity checks.
@@ -80,6 +80,8 @@ class Store:
                 return {'success':False,'message':'Tài khoản đã bị xóa. Liên hệ quản trị local.'}
             user = db.execute('SELECT salt,pw FROM users WHERE username=?',(username,)).fetchone()
             if user is None:
+                if not allow_register:
+                    return {'success':False,'message':'Sai tài khoản hoặc mật khẩu.'}
                 salt = secrets.token_hex(8)
                 db.execute('INSERT INTO users VALUES (?,?,?,?)',
                            (username,salt,hash_pw(password,salt),int(time.time())))

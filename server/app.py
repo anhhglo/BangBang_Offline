@@ -268,10 +268,13 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(400,dict(success=False,message=str(exc)))
         if path == "/api/login":
             payload = self._read_json()
-            if self._is_public() and str(payload.get("username") or "").strip() not in self.PUBLIC_USERS:
-                # Public tunnel: no self-registration, no access to other local accounts.
+            username = str(payload.get("username") or "").strip()
+            public = self._is_public()
+            if public and username not in self.PUBLIC_USERS:
+                # Public tunnel: no access to other local accounts.
                 return self._json(200, {"success": False, "message": "Sai tài khoản hoặc mật khẩu."}, clear_cookie=True)
-            result = STORE.login(str(payload.get("username") or ""), str(payload.get("password") or ""))
+            # Same normalized name for the gate and the login; public requests never create accounts.
+            result = STORE.login(username, str(payload.get("password") or ""), allow_register=not public)
             if result.get("success"):
                 cookie = result.pop("cookie")
                 return self._json(200, result, set_cookie=cookie)
