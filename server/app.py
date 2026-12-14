@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import gzip
+import hashlib
 import os
 import json
 import logging
@@ -80,6 +82,75 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_error(421, 'Misdirected Request')
                 return False
         return True
+
+    # ---- static-file speed: gzip for text-like files + browser caching -----------------
+    # The game fetches ~180 MB of JSON catalogs and a 14 MB wasm per session. They shrink
+    # 8-15x with gzip, which matters most behind a slow/high-latency tunnel. Compressed copies
+    # are built once and cached on disk (data/_gzcache); png/jpg/mp3 are already compressed.
+    GZIP_EXT = {".json", ".js", ".mjs", ".wasm", ".css", ".html", ".svg", ".xml", ".txt", ".map"}
+    CACHE_LONG = {".png", ".jpg", ".jpeg", ".webp", ".mp3", ".ogg", ".swf", ".wasm", ".json"}
+    _gz_lock = threading.Lock()
+
+    def send_response(self, code, message=None):
+        self._status = code
+        super().send_response(code, message)
+
+    def end_headers(self):
+        if getattr(self, "_status", 0) == 200 and self.command in ("GET", "HEAD") \
+                and not self.path.startswith(("/api/", "/capi", "/health", "/admin")):
+            ext = os.path.splitext(urlparse(self.path).path)[1].lower()
+            if ext in self.CACHE_LONG:
+                self.send_header("Cache-Control", "public, max-age=86400")
+        super().end_headers()
+
+    def send_head(self):
+        path = self.translate_path(self.path)
+        ext = os.path.splitext(path)[1].lower()
+        if (ext not in self.GZIP_EXT or "gzip" not in (self.headers.get("Accept-Encoding") or "").lower()
+                or self.headers.get("Range") or not os.path.isfile(path)):
+            return super().send_head()
+        try:
+            st = os.stat(path)
+            if st.st_size < 2048:
+                return super().send_head()
+            key = hashlib.sha1(f"{path}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()
+            cache = DATA / "_gzcache"
+            gz_path = cache / (key + ".gz")
+            if not gz_path.exists():
+                with self._gz_lock:
+                    if not gz_path.exists():
+                        cache.mkdir(parents=True, exist_ok=True)
+                        tmp = cache / (key + ".tmp")
+                        with open(path, "rb") as src, gzip.GzipFile(str(tmp), "wb", compresslevel=6, mtime=0) as out:
+                            while True:
+                                chunk = src.read(1 << 20)
+                                if not chunk:
+                                    break
+                                out.write(chunk)
+                        os.replace(tmp, gz_path)
+            f = open(gz_path, "rb")
+            size = os.fstat(f.fileno()).st_size
+        except OSError:
+            return super().send_head()
+        ims = self.headers.get("If-Modified-Since")
+        if ims:
+            from email.utils import parsedate_to_datetime
+            try:
+                if int(st.st_mtime) <= int(parsedate_to_datetime(ims).timestamp()):
+                    f.close()
+                    self.send_response(304)
+                    self.end_headers()
+                    return None
+            except (TypeError, ValueError):
+                pass
+        self.send_response(200)
+        self.send_header("Content-Type", self.guess_type(path))
+        self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Last-Modified", self.date_time_string(st.st_mtime))
+        self.end_headers()
+        return f
 
     def list_directory(self, path):
         self.send_error(404, 'Not found')
