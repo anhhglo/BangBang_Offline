@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import secrets
 import socket
 import ssl
@@ -125,7 +126,8 @@ def _same_origin(handler):
         return False
     try:
         parsed = urlsplit(origin)
-        scheme = "https" if isinstance(handler.connection, ssl.SSLSocket) else "http"
+        public = os.environ.get("BB_PUBLIC_HOST", "").strip().lower()
+        scheme = "https" if isinstance(handler.connection, ssl.SSLSocket) or (public and host.lower() == public) else "http"
         return (parsed.scheme == scheme and parsed.netloc.lower() == host.lower()
                 and parsed.username is None and not parsed.path.rstrip("/")
                 and not parsed.query and not parsed.fragment)
