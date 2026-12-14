@@ -167,8 +167,22 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")
         super().end_headers()
 
+    def _redirect_to_html5(self, path: str) -> bool:
+        """Public visitors get the HTML5 client; the root page is the Flash launcher,
+        which current browsers cannot run."""
+        if path not in ("/", "/index.html") or not self._is_public():
+            return False
+        self.send_response(302)
+        self.send_header("Location", "/html5/")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
+
     def do_HEAD(self) -> None:
         path = urlparse(self.path).path
+        if self._redirect_to_html5(path):
+            return
         import admin_buff
         if path.startswith('/api/admin/'):
             return admin_buff.handle(self)
@@ -272,6 +286,8 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+        if self._redirect_to_html5(path):
             return
         if path in ("/", "/index.html"):
             self.path = "/index.html"
