@@ -14,6 +14,7 @@ import logging
 import math
 import queue
 import struct
+import os
 import threading
 import time
 import uuid
@@ -22,6 +23,11 @@ import storage
 
 log = logging.getLogger(__name__)
 TICK_SECONDS = .02
+# Battle-phase checkpoints are written every PERSIST_EVERY ticks (default 5 = 100 ms) instead of
+# every 20 ms tick; output still goes out every tick. Anything that changes the outcome (finish,
+# settlement, leave, phase change, error) is still committed before it is published.
+# BB_PERSIST_EVERY=1 restores one commit per tick. A crash can lose at most this window.
+PERSIST_EVERY = max(1, int(os.environ.get('BB_PERSIST_EVERY', '5') or 5))
 LOADING_TIMEOUT = 20.0
 DISCONNECT_GRACE = 120.0
 QUEUE_BYTES = 4 * 1024 * 1024
@@ -131,6 +137,7 @@ class Match:
     last_real: float = field(default_factory=time.monotonic)
     finished_at: float = 0.0
     ticks: int = 0
+    persisted_ticks: int = 0
     error: str = ''
     dirty: bool = False
     inputs: deque = field(default_factory=deque)
@@ -228,7 +235,8 @@ class BattleService:
                                 self._publish_status(match)
                         if dirty:
                             try:
-                                self._persist_many(dirty)
+                                due=[m for m in dirty if self._persist_due(m)]
+                                if due:self._persist_many(due)
                                 for match in dirty:self._publish_committed(match)
                             except Exception as exc:
                                 for match in dirty:
@@ -663,6 +671,12 @@ class BattleService:
             self.matches.pop(match.room_id,None)
         return match.dirty
 
+    def _persist_due(self,match):
+        if (PERSIST_EVERY<=1 or match.error or match.phase!='battle' or match.arena.pk['finished']
+                or any(packet[0]==1708 for packet in match.pending)):
+            return True
+        return match.ticks-match.persisted_ticks>=PERSIST_EVERY
+
     def _persist(self,match):
         self._persist_many([match])
 
@@ -708,7 +722,7 @@ class BattleService:
                 for ident,state in settled.items():
                     match.states[ident].clear();match.states[ident].update(state)
                 match.state['battle'].update(completed_recorded=True,rank_result=merged)
-            match.phase=phase;match.dirty=False
+            match.phase=phase;match.dirty=False;match.persisted_ticks=match.ticks
             if phase=='finished' and not match.finished_at:match.finished_at=time.monotonic()
             self._publish_status(match)
 
