@@ -1,13 +1,57 @@
 """Existing local web login semantics, persisted transactionally in SQLite."""
 import hashlib
+import hmac
 import secrets
+import threading
 import time
 from storage import connection
 from account_lifecycle import account_lock, blocked, valid_user
 
 
-def hash_pw(password, salt):
+_PBKDF2_PREFIX = 'pbkdf2_sha256$'
+_PBKDF2_ROUNDS = 200_000
+
+
+def _legacy_hash(password, salt):
     return hashlib.sha256((salt+password).encode('utf-8')).hexdigest()
+
+
+def hash_pw(password, salt):
+    """Salted PBKDF2-HMAC-SHA256 (was a single SHA-256 round)."""
+    digest = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt.encode('utf-8'), _PBKDF2_ROUNDS)
+    return f'{_PBKDF2_PREFIX}{_PBKDF2_ROUNDS}${digest.hex()}'
+
+
+def verify_pw(stored, password, salt):
+    """Return (ok, needs_upgrade). Accepts legacy SHA-256 rows and upgrades them on success."""
+    if stored.startswith(_PBKDF2_PREFIX):
+        try:
+            rounds = int(stored.split('$')[1])
+        except (IndexError, ValueError):
+            return False, False
+        digest = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt.encode('utf-8'), rounds)
+        ok = hmac.compare_digest(stored, f'{_PBKDF2_PREFIX}{rounds}${digest.hex()}')
+        return ok, ok and rounds < _PBKDF2_ROUNDS
+    ok = hmac.compare_digest(stored, _legacy_hash(password, salt))
+    return ok, ok
+
+
+# In-memory brute-force throttle: 8 wrong passwords per account -> 5 minute pause.
+_FAIL_LIMIT, _FAIL_WINDOW = 8, 300
+_fails, _fails_lock = {}, threading.Lock()
+
+
+def _throttled(username):
+    with _fails_lock:
+        now = time.time()
+        recent = [t for t in _fails.get(username.lower(), []) if now - t < _FAIL_WINDOW]
+        _fails[username.lower()] = recent
+        return len(recent) >= _FAIL_LIMIT
+
+
+def _record_fail(username):
+    with _fails_lock:
+        _fails.setdefault(username.lower(), []).append(time.time())
 
 
 class Store:
@@ -29,6 +73,8 @@ class Store:
         local_test = username == '1' and len(password) >= 1
         if not local_test and (not 3<=len(username)<=32 or len(password)<6):
             return {'success':False,'message':'Tài khoản 3–32 ký tự, mật khẩu ≥ 6.'}
+        if _throttled(username):
+            return {'success':False,'message':'Sai mật khẩu quá nhiều lần. Thử lại sau 5 phút.'}
         with account_lock(username, self.path), connection(self.path,write=True) as db:
             if blocked(db, username):
                 return {'success':False,'message':'Tài khoản đã bị xóa. Liên hệ quản trị local.'}
@@ -37,8 +83,13 @@ class Store:
                 salt = secrets.token_hex(8)
                 db.execute('INSERT INTO users VALUES (?,?,?,?)',
                            (username,salt,hash_pw(password,salt),int(time.time())))
-            elif user['pw']!=hash_pw(password,user['salt']):
-                return {'success':False,'message':'Sai tài khoản hoặc mật khẩu.'}
+            else:
+                ok, upgrade = verify_pw(user['pw'], password, user['salt'])
+                if not ok:
+                    _record_fail(username)
+                    return {'success':False,'message':'Sai tài khoản hoặc mật khẩu.'}
+                if upgrade:
+                    db.execute('UPDATE users SET pw=? WHERE username=?',(hash_pw(password,user['salt']),username))
             token,cookie = self._mint(db,username)
         return dict(success=True,username=username,loginToken=token,cookie=cookie)
 
