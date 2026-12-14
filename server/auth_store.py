@@ -73,9 +73,10 @@ class Store:
         local_test = username == '1' and len(password) >= 1
         if not local_test and (not 3<=len(username)<=32 or len(password)<6):
             return {'success':False,'message':'Tài khoản 3–32 ký tự, mật khẩu ≥ 6.'}
-        if _throttled(username):
-            return {'success':False,'message':'Sai mật khẩu quá nhiều lần. Thử lại sau 5 phút.'}
         with account_lock(username, self.path), connection(self.path,write=True) as db:
+            # Check inside the per-account lock so concurrent guesses cannot all pass before any failure is recorded.
+            if _throttled(username):
+                return {'success':False,'message':'Sai mật khẩu quá nhiều lần. Thử lại sau 5 phút.'}
             if blocked(db, username):
                 return {'success':False,'message':'Tài khoản đã bị xóa. Liên hệ quản trị local.'}
             user = db.execute('SELECT salt,pw FROM users WHERE username=?',(username,)).fetchone()
