@@ -7,6 +7,8 @@ shared combat. Native packets continue to own client phase transitions.
 from copy import deepcopy
 import json
 import logging
+import os
+import random
 import struct
 import time
 import uuid
@@ -294,6 +296,28 @@ class MultiplayerGate:
         self.hub.create(self.profile, self.generation, s['room'], s['bots'])
         return True
 
+    def _ensure_standing_room(self):
+        """Keep one bot-filled PvP room open so a joiner can always play.
+
+        Bots are rolled by the normal roster code (random distinct tanks per
+        side) and use the Bot V3 policy on both camps. Never blocks the caller.
+        """
+        if os.environ.get('BB_STANDING_ROOM', '1') == '0' or self.hub.has_standing():
+            return
+        try:
+            mode = random.choice([m for m in bot_setup.MODE_MAPS if m.startswith('pk_')])
+            setup = bot_setup.default_setup()
+            setup.update(mode=mode, allies=[5] * 4, enemies=[5] * 5,
+                         bot_ai='elite_v1', bot_ai_allies='elite_v1', bot_ai_enemies='elite_v1')
+            s = clean_state(self.state)
+            s['battle'] = None
+            s['room'] = dict(room_id=0, camp=1, ready=1, room_type=2, map_id=19, mode=3, state=0)
+            bot_setup.configure_room(s, self.db, setup=setup)
+            s['room']['name'] = ('Phòng luôn mở · ' + s['room']['name'])[:80]
+            self.hub.create_standing(s['room'], s['bots'])
+        except Exception:
+            log.exception('Cannot open the standing PvP room')
+
     def _solo_pve_room_change(self, payload):
         """Route native C600 edits back to the solo waiting-room owner.
 
@@ -546,6 +570,7 @@ class MultiplayerGate:
                     with storage.connection(write=True) as opened:
                         self.state.update(ranked_matches.brief(opened, self.profile))
                 self._refresh_profile(freeze=request['action'] == 'rank_queue')
+                self._ensure_standing_room()
                 bot = self._add_bot(request) if request['action'] == 'add_bot' else None
                 reply = self.hub.command(self.profile, self.generation, request, bot=bot)
                 self._send([(REPLY, encode_reply(reply))])
@@ -565,6 +590,7 @@ class MultiplayerGate:
         room = self._room()
         try:
             if mid == 607:
+                self._ensure_standing_room()
                 rooms = [self.wire.serialize_room_info(room_id=r['room_id'], num=r['human_count'],
                     max_num=10, map_id=r['map_id'], mode=r['mode'], state=0, is_validate=1,
                     room_type=r['room_type'], name=r['name']) for r in self.hub.list_rooms()]
@@ -594,6 +620,7 @@ class MultiplayerGate:
                 if len(payload) != 18:
                     raise ValueError('Yêu cầu vào phòng không hợp lệ.')
                 code = struct.unpack_from('<I', payload)[0]
+                self._ensure_standing_room()
                 if code:
                     self.hub.join(self.profile, self.generation, str(code))
                 else:

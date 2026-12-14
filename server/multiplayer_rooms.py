@@ -446,7 +446,32 @@ class RoomHub:
             slot = self._join_slot(room, camp)
             room['seats'][slot] = self._human(peer, slot)
             self._membership[profile_id] = room['room_id']
+            if not room['owner_id']:
+                room['owner_id'] = profile_id  # standing room: first human to arrive hosts it
             self._changed(room, 'joined', profile_id, reset_ready=True)
+            return self._public_room(room)
+
+    def has_standing(self):
+        """True while an unranked, still-waiting standing room is open for joining."""
+        with self._guard:
+            return any(r.get('standing') and r['phase'] == 'waiting' and not r['ranked']
+                       for r in self._rooms.values())
+
+    def create_standing(self, config, bots=()):
+        """Open one ownerless bot-filled casual room; idempotent while one is waiting.
+
+        The first human who joins becomes the owner. Joiners replace bots, so
+        the room is playable from the first player. When it starts or empties,
+        the next lobby/list/join request opens a fresh one.
+        """
+        with self._guard:
+            if self.has_standing():
+                return None
+            room = self._new_room(config)
+            room['standing'] = True
+            self._fill_bots(room, bots)
+            self._rooms[room['room_id']] = room
+            self._presence()
             return self._public_room(room)
 
     def _delete_room(self, room):
